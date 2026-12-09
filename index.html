@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>闪光粒子蛋糕</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 50% 46%, #160a1e 0%, #090410 58%, #030106 100%); }
+  #c { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  #c:active { cursor: grabbing; }
+  #tip { position: fixed; left: 0; right: 0; bottom: 16px; text-align: center;
+    color: #e9d3ea; font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 13px; letter-spacing: 1px; opacity: .5; pointer-events: none; user-select: none; }
+  #startOverlay{position:fixed;inset:0;z-index:20;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:rgba(3,1,6,.5);cursor:pointer;}
+  #startOverlay .so-title{font-size:56px;}
+  #startOverlay .so-sub{color:#ffe1f0;font-family:system-ui,"PingFang SC",sans-serif;font-size:16px;letter-spacing:1px;opacity:.92;}
+  #muteBtn{position:fixed;top:12px;right:12px;z-index:40;width:42px;height:42px;border-radius:50%;border:1px solid rgba(255,255,255,.25);background:rgba(30,20,40,.5);color:#fff;font-size:18px;cursor:pointer;line-height:1;}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="startOverlay"><div class="so-title">🔊</div><div class="so-sub">点击开始（开启音乐与音效）</div></div>
+<button id="muteBtn" title="声音开关">🔊</button>
+<div id="tip">拖动旋转 · 滚轮缩放 · 点一下：粒子聚成 Happy Birthday + 炸烟花</div>
+<script>
+(function () {
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var W = 0, H = 0, DPR = 1;
+  var SIZE_MUL = 2.2, ALPHA_CAP = 0.95;
+  var HUE_BASE = 350, HUE_K = 30;
+
+  // ---------- 音效（Web Audio 合成，无需外部文件） ----------
+  var AC = null, master = null, muted = false, musicTimer = null;
+  function initAudio() {
+    if (AC) return;
+    var Ctx = window.AudioContext || window.webkitAudioContext; if (!Ctx) return;
+    AC = new Ctx(); master = AC.createGain(); master.gain.value = 0.5;
+    var comp = AC.createDynamicsCompressor(); master.connect(comp); comp.connect(AC.destination);
+    try { AC.resume(); } catch (e) {}
+    startMusic(); updateMuteBtn();
+  }
+  function bellNote(freq, when, dur, vol, bright) {
+    if (!AC) return;
+    var o1 = AC.createOscillator(), o2 = AC.createOscillator(), g = AC.createGain(), g2 = AC.createGain();
+    o1.type = 'sine'; o1.frequency.value = freq; o2.type = 'sine'; o2.frequency.value = freq * 2; g2.gain.value = bright ? 0.5 : 0.22;
+    o1.connect(g); o2.connect(g2); g2.connect(g); g.connect(master);
+    g.gain.setValueAtTime(0.0001, when); g.gain.linearRampToValueAtTime(vol, when + 0.008); g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+    o1.start(when); o2.start(when); o1.stop(when + dur + 0.05); o2.stop(when + dur + 0.05);
+  }
+  function playChime() { if (!AC) return; var t = AC.currentTime + 0.01; bellNote(1046.5, t, 0.9, 0.32, true); bellNote(1318.5, t + 0.08, 0.9, 0.26, true); bellNote(1568.0, t + 0.16, 1.1, 0.22, true); }
+  function playBoom() {
+    if (!AC) return; var t = AC.currentTime, dur = 0.55;
+    var buf = AC.createBuffer(1, Math.floor(AC.sampleRate * dur), AC.sampleRate), d = buf.getChannelData(0);
+    for (var i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 2.2);
+    var src = AC.createBufferSource(); src.buffer = buf; var lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1000; var g = AC.createGain(); g.gain.value = 0.5;
+    src.connect(lp); lp.connect(g); g.connect(master); src.start(t);
+    var o = AC.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(130, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.32);
+    var g2 = AC.createGain(); g2.gain.setValueAtTime(0.45, t); g2.gain.exponentialRampToValueAtTime(0.001, t + 0.38); o.connect(g2); g2.connect(master); o.start(t); o.stop(t + 0.4);
+  }
+  var NOTE = { G4: 392.00, A4: 440.00, B4: 493.88, C5: 523.25, D5: 587.33, E5: 659.25, F5: 698.46, G5: 783.99, A5: 880.00 };
+  var MELODY = [['G4',.75],['G4',.25],['A4',1],['G4',1],['C5',1],['B4',2],['G4',.75],['G4',.25],['A4',1],['G4',1],['D5',1],['C5',2],['G4',.75],['G4',.25],['G5',1],['E5',1],['C5',1],['B4',1],['A4',2],['F5',.75],['F5',.25],['E5',1],['C5',1],['D5',1],['C5',2]];
+  function scheduleMelody(start, beat) { var t = start; for (var i = 0; i < MELODY.length; i++) { var n = MELODY[i][0], dur = MELODY[i][1] * beat; bellNote(NOTE[n], t, dur * 1.6 + 0.5, 0.16, false); t += dur; } return t; }
+  function startMusic() { if (!AC || musicTimer) return; var beat = 0.34; function loop() { if (!AC) return; var end = scheduleMelody(AC.currentTime + 0.2, beat); musicTimer = setTimeout(loop, (end - AC.currentTime + 2.4) * 1000); } loop(); }
+  function updateMuteBtn() { var b = document.getElementById('muteBtn'); if (b) b.textContent = muted ? '🔇' : '🔊'; }
+  function toggleMute() { if (!AC) { initAudio(); return; } muted = !muted; master.gain.setTargetAtTime(muted ? 0 : 0.5, AC.currentTime, 0.05); updateMuteBtn(); }
+  (function audioWire() {
+    var overlay = document.getElementById('startOverlay');
+    if (overlay) overlay.addEventListener('click', function () { initAudio(); overlay.style.display = 'none'; });
+    var mb = document.getElementById('muteBtn'); if (mb) mb.addEventListener('click', function (e) { e.stopPropagation(); toggleMute(); });
+  })();
+
+  function hsl2rgb(h, s, l) {
+    h = ((h % 360) + 360) % 360 / 360; var r, g, b;
+    if (s === 0) { r = g = b = l; } else {
+      var f = function (p, q, t) { if (t < 0) t += 1; if (t > 1) t -= 1; if (t < 1 / 6) return p + (q - p) * 6 * t; if (t < 1 / 2) return q; if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6; return p; };
+      var q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+      r = f(p, q, h + 1 / 3); g = f(p, q, h); b = f(p, q, h - 1 / 3);
+    } return [r * 255, g * 255, b * 255];
+  }
+  var spriteH = {}, spriteRGB = {};
+  function buildSprite(r, g, b) {
+    var s = 32, cv = document.createElement('canvas'); cv.width = cv.height = s; var g2 = cv.getContext('2d');
+    var grad = g2.createRadialGradient(16, 16, 0, 16, 16, 16);
+    grad.addColorStop(0, 'rgba(255,255,255,0.95)'); grad.addColorStop(0.16, 'rgba(' + r + ',' + g + ',' + b + ',0.92)');
+    grad.addColorStop(0.46, 'rgba(' + r + ',' + g + ',' + b + ',0.30)'); grad.addColorStop(1, 'rgba(' + r + ',' + g + ',' + b + ',0)');
+    g2.fillStyle = grad; g2.fillRect(0, 0, s, s); return cv;
+  }
+  function getSpriteH(hue) {
+    var qh = ((Math.round(hue / 6) * 6) % 360 + 360) % 360; if (spriteH[qh]) return spriteH[qh];
+    var c = hsl2rgb(qh, 0.62, 0.72); var cv = buildSprite(Math.round(c[0]), Math.round(c[1]), Math.round(c[2])); spriteH[qh] = cv; return cv;
+  }
+  function getSpriteRGB(r, g, b) {
+    var qr = Math.min(255, Math.round(r / 24) * 24), qg = Math.min(255, Math.round(g / 24) * 24), qb = Math.min(255, Math.round(b / 24) * 24);
+    var key = qr + '_' + qg + '_' + qb; if (spriteRGB[key]) return spriteRGB[key];
+    var cv = buildSprite(qr, qg, qb); spriteRGB[key] = cv; return cv;
+  }
+  var glowSprite = (function () {
+    var s = 64, cv = document.createElement('canvas'); cv.width = cv.height = s; var g2 = cv.getContext('2d');
+    var grad = g2.createRadialGradient(32, 32, 0, 32, 32, 32);
+    grad.addColorStop(0, 'rgba(255,220,150,0.95)'); grad.addColorStop(0.35, 'rgba(255,160,80,0.35)'); grad.addColorStop(1, 'rgba(255,150,70,0)');
+    g2.fillStyle = grad; g2.fillRect(0, 0, s, s); return cv;
+  })();
+
+  // ---------- 蛋糕粒子 ----------
+  var P = [], flamePos = [];
+  var rand = function (a, b) { return a + Math.random() * (b - a); };
+  function addHue(x, y, z, hue, br, bs) { P.push({ tx: x, ty: y, tz: z, hue: hue, rgb: null, br: br, bs: bs }); }
+  function addRGB(x, y, z, r, g, b, br, bs) { P.push({ tx: x, ty: y, tz: z, hue: null, rgb: [r, g, b], br: br, bs: bs }); }
+  function sparkle(x, y, z, sm) { var hue = HUE_BASE - (y + 1.4) * HUE_K + (Math.random() - 0.5) * 8; addHue(x, y, z, hue, 0.55 + Math.random() * 0.45, (0.045 + Math.random() * 0.03) * sm); }
+  function tierVol(R, yB, yT, nS, nF, sm) {
+    for (var i = 0; i < nS; i++) { var th = Math.random() * 6.2832, y = rand(yB, yT), rr = R * (0.93 + Math.random() * 0.15); sparkle(Math.cos(th) * rr, y, Math.sin(th) * rr, sm); }
+    for (var j = 0; j < nF; j++) { var t = Math.random() * 6.2832, y2 = rand(yB, yT), r2 = R * Math.sqrt(Math.random()) * 0.9; addHue(Math.cos(t) * r2, y2, Math.sin(t) * r2, HUE_BASE - (y2 + 1.4) * HUE_K, 0.18 + Math.random() * 0.22, (0.04 + Math.random() * 0.02) * sm); }
+  }
+  function topVol(R, y, n, sm) { for (var i = 0; i < n; i++) { var th = Math.random() * 6.2832, rr = Math.sqrt(Math.random()) * R * (0.95 + Math.random() * 0.1); sparkle(Math.cos(th) * rr, y + (Math.random() - 0.5) * 0.06, Math.sin(th) * rr, sm); } }
+  function rOuter(y) { if (y < -0.02) return 2.8; if (y < 0.9) return 2.05; return 1.35; }
+  function garland() { var turns = 4.2, N = 1300; for (var i = 0; i < N; i++) { var fr = i / N, y = -1.4 + fr * 3.1, R = rOuter(y) + 0.06, ang = fr * turns * 6.2832, x = Math.cos(ang) * R, z = Math.sin(ang) * R; addRGB(x, y + Math.sin(ang * 3) * 0.03, z, 255, 248, 235, 0.85 + Math.random() * 0.15, 0.05 + Math.random() * 0.02); } }
+  function drips(R, yTop, cnt) { for (var d = 0; d < cnt; d++) { var ang = (d / cnt) * 6.2832 + Math.random() * 0.05, len = 0.1 + Math.random() * 0.18, cx = Math.cos(ang), cz = Math.sin(ang), steps = 5 + Math.floor(Math.random() * 4); for (var s = 0; s < steps; s++) { var fr = s / steps, y = yTop - fr * len, rr = R * (0.99 + 0.012 * Math.sin(fr * 3.14)); addRGB(cx * rr, y, cz * rr, 255, 232, 244, 0.55 + Math.random() * 0.4, 0.04 + Math.random() * 0.02); } } }
+  function candle(x, z, baseY) {
+    var topY = baseY + 0.9;
+    for (var i = 0; i < 55; i++) { var th = Math.random() * 6.2832, r = 0.05 * (0.9 + Math.random() * 0.2); addRGB(x + Math.cos(th) * r, rand(baseY + 0.15, topY), z + Math.sin(th) * r, 255, 250, 246, 0.6 + Math.random() * 0.3, 0.035); }
+    for (var f = 0; f < 80; f++) { var t = Math.random(), yy = topY + t * 0.34, sp = 0.045 * (1 - t) + 0.006, w = Math.random(); addRGB(x + (Math.random() - 0.5) * sp * 2, yy, z + (Math.random() - 0.5) * sp * 2, 255, 240 * (1 - w) + 150 * w, 180 * (1 - w) + 70 * w, 0.95, 0.035); }
+    flamePos.push({ x: x, y: topY + 0.13, z: z });
+  }
+  // 一朵粒子小花（玫瑰质感的粉色光点）
+  function flower(cx, cy, cz, s, hue) {
+    for (var p = 0; p < 6; p++) {
+      var pa = p * 1.0472 + Math.random() * 0.3;
+      var pdx = Math.cos(pa), pdz = Math.sin(pa);
+      var pcx = cx + pdx * 0.52 * s, pcz = cz + pdz * 0.52 * s;
+      for (var i = 0; i < 26; i++) {
+        var along = (Math.random() * 2 - 1) * 0.55 * s, across = (Math.random() * 2 - 1) * 0.32 * s;
+        var px = pcx + pdx * along - pdz * across;
+        var pz = pcz + pdz * along + pdx * across;
+        var py = cy + (Math.random() - 0.5) * 0.18 * s;
+        var c = hsl2rgb(hue + (Math.random() - 0.5) * 14, 0.75, 0.52 + Math.random() * 0.24);
+        if (Math.random() < 0.08) { c = [255, 235, 244]; }
+        addRGB(px, py, pz, c[0], c[1], c[2], 0.3 + Math.random() * 0.26, 0.055);
+      }
+    }
+    for (var j = 0; j < 12; j++) {
+      var rr = Math.random() * 0.14 * s, aa = Math.random() * 6.2832;
+      addRGB(cx + Math.cos(aa) * rr, cy + (Math.random() - 0.5) * 0.08 * s, cz + Math.sin(aa) * rr, 255, 205, 150, 0.35 + Math.random() * 0.2, 0.05);
+    }
+  }
+  function flowerRing() {
+    var N = 12, Rf = 3.15, yf = -1.5;
+    for (var i = 0; i < N; i++) {
+      var a = i / N * 6.2832;
+      flower(Math.cos(a) * Rf, yf, Math.sin(a) * Rf, 0.62 + Math.random() * 0.16, 332 + Math.random() * 16);
+    }
+    for (var g = 0; g < 70; g++) {
+      var a3 = Math.random() * 6.2832, rr2 = Rf + 0.16 + Math.random() * 0.12;
+      addRGB(Math.cos(a3) * rr2, yf - 0.08 + Math.random() * 0.14, Math.sin(a3) * rr2, 90, 165, 92, 0.2 + Math.random() * 0.18, 0.05);
+    }
+  }
+  tierVol(2.8, -1.4, 0.0, 1250, 360, 1.0); topVol(2.8, 0.0, 460, 1.0);
+  tierVol(2.05, 0.0, 0.9, 900, 270, 0.95); topVol(2.05, 0.9, 330, 0.95);
+  tierVol(1.35, 0.9, 1.7, 650, 200, 0.9); topVol(1.35, 1.7, 240, 0.9);
+  drips(2.8, 0.0, 30); drips(2.05, 0.9, 24); drips(1.35, 1.7, 18);
+  garland();
+  for (var k = 0; k < 3; k++) { var a = k * 2.0944 + 0.5; candle(Math.cos(a) * 0.6, Math.sin(a) * 0.6, 1.7); }
+  flowerRing();
+  for (var di = 0; di < 360; di++) { var rr = 3.4 + Math.random() * 6, th = Math.random() * 6.2832, y = rand(-3, 6); addHue(Math.cos(th) * rr, y, Math.sin(th) * rr, 180 + Math.random() * 160, 0.15 + Math.random() * 0.4, 0.035 + Math.random() * 0.02); }
+
+  for (var pi = 0; pi < P.length; pi++) {
+    var p = P[pi];
+    var th2 = Math.random() * 6.2832, ph = Math.acos(2 * Math.random() - 1), rrr = 7 + Math.random() * 8;
+    p.sx = Math.sin(ph) * Math.cos(th2) * rrr; p.sy = Math.cos(ph) * rrr * 0.7 + 0.5; p.sz = Math.sin(ph) * Math.sin(th2) * rrr;
+    p.delay = 0; p.tp = Math.random() * 6.2832; p.ts = 1.2 + Math.random() * 2.2;
+  }
+
+  // ---------- 粒子文字：Happy Birthday ----------
+  var TP = [], textShow = 0, textTarget = 0, textAspect = 3.2, textBuilt = false;
+  function buildText() {
+    TP = []; textBuilt = true;
+    var font = '150px "GreatVibesLocal","Great Vibes","Monotype Corsiva","Edwardian Script ITC","Palace Script MT","Apple Chancery","Snell Roundhand","Lucida Calligraphy","Segoe Script",cursive';
+    var cv = document.createElement('canvas'), c = cv.getContext('2d');
+    c.font = font; var m = c.measureText('Happy Birthday');
+    cv.width = Math.ceil(m.width + 60); cv.height = 260; c = cv.getContext('2d');
+    c.font = font; c.fillStyle = '#fff'; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.fillText('Happy Birthday', cv.width / 2, cv.height / 2);
+    var data = c.getImageData(0, 0, cv.width, cv.height).data;
+    var raw = [], step = 3;
+    for (var y = 0; y < cv.height; y += step) for (var x = 0; x < cv.width; x += step) {
+      if (data[(y * cv.width + x) * 4 + 3] > 140) raw.push([x / cv.width - 0.5, y / cv.height - 0.5]);
+    }
+    textAspect = cv.width / cv.height;
+    var max = 1500;
+    if (raw.length > max) { var p2 = [], stride = raw.length / max; for (var i = 0; i < max; i++) p2.push(raw[Math.floor(i * stride)]); raw = p2; }
+    for (var j = 0; j < raw.length; j++) {
+      var t = raw[j][0] + 0.5; // 0..1 左→右
+      var rr = 255, gg = Math.round(211 + (170 - 211) * t), bb = Math.round(106 + (212 - 106) * t); // 金→粉
+      TP.push({ nx: raw[j][0], ny: raw[j][1], r: rr, g: gg, b: bb, ang: Math.random() * 6.2832, rad: 0.25 + Math.random() * 0.75, tp: Math.random() * 6.2832, ts: 2 + Math.random() * 3 });
+    }
+  }
+  // 先加载连笔花体，加载好再取字（否则会退回普通字体）
+  (function initText() {
+    var done = false;
+    function go() { if (!done) { done = true; buildText(); } }
+    var u = 'ht' + 'tps' + '://' + 'cdn.jsdelivr.net' + '/npm/@fontsource/great-vibes/files/great-vibes-latin-400-normal.woff2';
+    try {
+      var ff = new FontFace('GreatVibesLocal', 'url("' + u + '")');
+      ff.load().then(function (f) { document.fonts.add(f); go(); }).catch(function () { go(); });
+    } catch (e) { go(); }
+    setTimeout(go, 1800);
+  })();
+
+  // ---------- 烟花 ----------
+  var FW = [], lastFW = 0, FWHUES = [45, 320, 200, 280, 15];
+  function spawnFireworks() {
+    var now = performance.now(); if (now - lastFW < 700) return; lastFW = now;
+    playBoom();
+    for (var c = 0; c < flamePos.length; c++) {
+      var o = flamePos[c];
+      for (var i = 0; i < 110; i++) {
+        var th = Math.random() * 6.2832, ph = Math.acos(2 * Math.random() - 1), spd = 2.2 + Math.random() * 5.5;
+        FW.push({ x: o.x, y: o.y, z: o.z, vx: Math.sin(ph) * Math.cos(th) * spd, vy: Math.cos(ph) * spd + 1.4, vz: Math.sin(ph) * Math.sin(th) * spd, life: 1.1 + Math.random() * 0.9, max: 2.0, hue: FWHUES[(Math.random() * FWHUES.length) | 0] + (Math.random() - 0.5) * 25, bs: 0.05 + Math.random() * 0.03 });
+      }
+    }
+  }
+
+  var rotY = 0.5, rotX = -0.12, focal = 700, camDist = 12.5, worldCY = 0.4;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2); W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * DPR; canvas.height = H * DPR; canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0); focal = Math.max(H * 1.05, 640);
+  }
+  resize(); window.addEventListener('resize', resize);
+
+  var animStart = 0, animDur = 1.7, spread = 1.1;
+  function scatter() { animStart = performance.now(); for (var i = 0; i < P.length; i++) P[i].delay = Math.random() * spread; }
+  scatter(); setTimeout(scatter, 50);
+  setTimeout(function () { spawnFireworks(); textTarget = 1; playChime(); }, 2300);
+
+  var isDown = false, moved = 0, px = 0, py = 0;
+  canvas.addEventListener('pointerdown', function (e) { isDown = true; moved = 0; px = e.clientX; py = e.clientY; });
+  window.addEventListener('pointerup', function () {
+    if (isDown && moved < 6) { textTarget = textShow > 0.5 ? 0 : 1; if (textTarget === 1) { scatter(); spawnFireworks(); playChime(); } }
+    isDown = false;
+  });
+  window.addEventListener('pointermove', function (e) { if (!isDown) return; var dx = e.clientX - px, dy = e.clientY - py; moved += Math.abs(dx) + Math.abs(dy); rotY += dx * 0.01; rotX += dy * 0.006; rotX = Math.max(-0.7, Math.min(0.7, rotX)); px = e.clientX; py = e.clientY; });
+  canvas.addEventListener('wheel', function (e) { e.preventDefault(); focal = Math.max(360, Math.min(1800, focal - e.deltaY * 0.7)); }, { passive: false });
+
+  function proj(px2, py2, pz2) {
+    var x1 = px2 * Math.cos(rotY) + pz2 * Math.sin(rotY), z1 = -px2 * Math.sin(rotY) + pz2 * Math.cos(rotY);
+    var y2 = (py2 - worldCY) * Math.cos(rotX) - z1 * Math.sin(rotX), z2 = (py2 - worldCY) * Math.sin(rotX) + z1 * Math.cos(rotX);
+    var zc = camDist - z2; return { x: W / 2 + x1 * focal / zc, y: H * 0.52 - y2 * focal / zc, zc: zc };
+  }
+
+  function drawTextParticles(t) {
+    if (textShow < 0.01) return;
+    var textW = Math.min(W * 0.82, 980), textH = textW / textAspect;
+    var cxT = W / 2, cyT = H * 0.42;
+    var pEase = textShow < 0.5 ? 2 * textShow * textShow : 1 - Math.pow(-2 * textShow + 2, 2) / 2; // easeInOut
+    var dot = Math.max(2, Math.min(6, textH * 0.03));
+    for (var i = 0; i < TP.length; i++) {
+      var tp = TP[i];
+      var tx = cxT + tp.nx * textW, ty = cyT + tp.ny * textH;
+      var scx = cxT + Math.cos(tp.ang) * tp.rad * W * 0.55, scy = cyT + Math.sin(tp.ang) * tp.rad * H * 0.55;
+      var x = scx + (tx - scx) * pEase, y = scy + (ty - scy) * pEase;
+      var tw = 0.65 + 0.35 * Math.sin(t * tp.ts + tp.tp);
+      var a = textShow * (0.75 + 0.25 * tw);
+      if (a < 0.02) continue;
+      ctx.globalAlpha = Math.min(1, a);
+      var d = dot * (0.8 + 0.4 * tw);
+      ctx.drawImage(getSpriteRGB(tp.r, tp.g, tp.b), x - d / 2, y - d / 2, d, d);
+    }
+  }
+
+  var t0 = 0, last = 0, drift = 0;
+  function easeOut(x) { return 1 - Math.pow(1 - x, 3); }
+  function frame(now) {
+    if (!t0) { t0 = now; last = now; }
+    var dt = Math.min(0.05, (now - last) / 1000); last = now;
+    var t = (now - t0) / 1000, el = (now - animStart) / 1000;
+    drift += dt * 9;
+    textShow += (textTarget - textShow) * 0.10;
+    rotY += 0.0035;
+    ctx.clearRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'lighter';
+
+    for (var fi = 0; fi < flamePos.length; fi++) {
+      var fp = flamePos[fi]; var pr = proj(fp.x, fp.y, fp.z); if (pr.zc < 1) continue;
+      var bd = 0.55 * focal / pr.zc; ctx.globalAlpha = 0.55; ctx.drawImage(glowSprite, pr.x - bd / 2, pr.y - bd / 2, bd, bd);
+    }
+    for (var i2 = FW.length - 1; i2 >= 0; i2--) {
+      var f = FW[i2];
+      f.vy -= 6 * dt; f.vx *= 0.985; f.vy *= 0.985; f.vz *= 0.985;
+      f.x += f.vx * dt; f.y += f.vy * dt; f.z += f.vz * dt; f.life -= dt;
+      if (f.life <= 0) { FW.splice(i2, 1); continue; }
+      var fpr = proj(f.x, f.y, f.z); if (fpr.zc < 0.5) continue;
+      var lifeF = Math.max(0, f.life / f.max); ctx.globalAlpha = Math.min(1, lifeF);
+      var fs2 = f.bs * focal / fpr.zc * SIZE_MUL; if (fs2 < 2) fs2 = 2;
+      ctx.drawImage(getSpriteH(f.hue), fpr.x - fs2 / 2, fpr.y - fs2 / 2, fs2, fs2);
+    }
+    for (var i = 0; i < P.length; i++) {
+      var p = P[i];
+      var prog = (el - p.delay) / animDur; var e = prog <= 0 ? 0 : prog >= 1 ? 1 : easeOut(prog);
+      var x = p.sx + (p.tx - p.sx) * e, y = p.sy + (p.ty - p.sy) * e, z = p.sz + (p.tz - p.sz) * e;
+      var pp = proj(x, y, z); if (pp.zc < 0.5) continue;
+      var depthFade = Math.max(0.3, Math.min(1, 1.4 - pp.zc * 0.05));
+      var tw = 0.7 + 0.3 * Math.sin(t * p.ts + p.tp);
+      var alpha = p.br * depthFade * tw; if (e < 1) alpha *= 0.7 + 0.3 * e;
+      if (alpha < 0.02) continue;
+      var d = p.bs * focal / pp.zc * SIZE_MUL; if (d < 2) d = 2;
+      ctx.globalAlpha = Math.min(ALPHA_CAP, alpha);
+      var sp = p.rgb ? getSpriteRGB(p.rgb[0], p.rgb[1], p.rgb[2]) : getSpriteH(p.hue + drift);
+      ctx.drawImage(sp, pp.x - d / 2, pp.y - d / 2, d, d);
+    }
+    drawTextParticles(t);
+    ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
